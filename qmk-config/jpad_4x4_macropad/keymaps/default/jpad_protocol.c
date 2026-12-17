@@ -8,6 +8,76 @@
 
 _Static_assert(JPAD_FRAGMENT_PAYLOAD_SIZE == JPAD_RESPONSE_PAYLOAD_SIZE, "Fragments and responses must fit the same report");
 
+// Set JPAD_PROTOCOL_TRACE=1 in rules.mk to log every report that arrives, not
+// just the ones that are rejected.
+#ifndef JPAD_PROTOCOL_TRACE
+#    define JPAD_PROTOCOL_TRACE 0
+#endif
+
+#define JPAD_HEX_BYTES 12
+
+static const char *command_name(uint8_t command)
+{
+    switch (command)
+    {
+        case JPAD_CMD_SET_ENCODER:
+            return "set encoder";
+        case JPAD_CMD_SET_MACRO:
+            return "set macro";
+        case JPAD_CMD_SET_REPEAT:
+            return "set repeat";
+        case JPAD_CMD_GET_LAYOUT:
+            return "get layout";
+        case JPAD_CMD_SET_LAYOUT:
+            return "set layout";
+        case JPAD_CMD_SAVE_LAYOUT:
+            return "save layout";
+        case JPAD_CMD_RESET_LAYOUT:
+            return "reset layout";
+        case JPAD_CMD_PING:
+            return "ping";
+        default:
+            return "unknown";
+    }
+}
+
+static const char *error_name(uint8_t error)
+{
+    switch (error)
+    {
+        case JPAD_ERROR_UNSUPPORTED_COMMAND:
+            return "unsupported command";
+        case JPAD_ERROR_MALFORMED_PACKET:
+            return "malformed packet";
+        case JPAD_ERROR_LAYOUT_REJECTED:
+            return "layout rejected";
+        default:
+            return "unknown error";
+    }
+}
+
+// Prints the first bytes of a report so a shifted or truncated packet is easy
+// to recognise in `qmk console`.
+static void log_hex(const char *label, const uint8_t *data, uint16_t length)
+{
+    char    hex[3 * JPAD_HEX_BYTES + 1];
+    uint8_t shown  = length < JPAD_HEX_BYTES ? (uint8_t)length : JPAD_HEX_BYTES;
+    uint8_t offset = 0;
+
+    for (uint8_t index = 0; index < shown; index++)
+    {
+        if (index > 0)
+        {
+            hex[offset++] = ' ';
+        }
+        hex[offset++] = "0123456789ABCDEF"[data[index] >> 4];
+        hex[offset++] = "0123456789ABCDEF"[data[index] & 0x0F];
+    }
+    hex[offset] = '\0';
+
+    dprintf("jpad: %s (len %u): %s%s\n", label, length, hex, length > shown ? " ..." : "");
+}
+
 static uint8_t blob[JPAD_BLOB_MAX];
 static uint16_t blob_length = 0;
 
@@ -51,6 +121,7 @@ static void send_error(uint8_t error)
     memset(report, 0, sizeof(report));
     report[0] = JPAD_RSP_ERROR;
     report[1] = error;
+    dprintf("jpad: -> error %u (%s)\n", error, error_name(error));
     raw_hid_send(report, RAW_EPSIZE);
 }
 
@@ -68,6 +139,7 @@ static bool apply_macro_payload(const uint8_t *data, uint16_t length)
 {
     if (length < 5)
     {
+        dprintf("jpad: macro payload needs at least 5 bytes, got %u\n", length);
         return false;
     }
 
@@ -77,57 +149,80 @@ static bool apply_macro_payload(const uint8_t *data, uint16_t length)
     uint16_t delay_ms = (uint16_t)((uint16_t)data[3] | ((uint16_t)data[4] << 8));
 
     jpad_macro_t *macro = jpad_config_macro(layer, index);
-    if (macro == NULL || step_count > JPAD_MAX_STEPS)
+    if (macro == NULL)
     {
+        dprintf("jpad: macro layer %u slot %u is out of range (layers 0..%u, slots 0..%u)\n", layer, index, JPAD_NUM_LAYERS - 1, JPAD_NUM_MACROS - 1);
         return false;
     }
 
-    uint16_t repeat_interval = macro->repeat_interval;
-    memset(macro, 0, sizeof(*macro));
-    macro->step_count = step_count;
-    macro->delay_ms = delay_ms;
-    macro->repeat_interval = repeat_interval;
+    if (step_count > JPAD_MAX_STEPS)
+    {
+        dprintf("jpad: macro has %u steps, at most %u fit\n", step_count, JPAD_MAX_STEPS);
+        return false;
+    }
+
+    // Parse into a scratch copy so a rejected payload leaves the live slot alone.
+    jpad_macro_t updated;
+    memset(&updated, 0, sizeof(updated));
+    updated.step_count = step_count;
+    updated.delay_ms = delay_ms;
+    updated.repeat_interval = macro->repeat_interval;
 
     uint16_t offset = 5;
     for (uint8_t step_index = 0; step_index < step_count; step_index++)
     {
         if (offset + 1 > length)
         {
+            dprintf("jpad: macro payload ended before step %u\n", step_index);
             return false;
         }
 
         uint8_t key_count = data[offset++];
         if (key_count > JPAD_MAX_STEP_KEYS)
         {
+            dprintf("jpad: step %u has %u keycodes, at most %u fit\n", step_index, key_count, JPAD_MAX_STEP_KEYS);
             return false;
         }
 
-        macro->steps[step_index].key_count = key_count;
+        updated.steps[step_index].key_count = key_count;
         for (uint8_t key_index = 0; key_index < key_count; key_index++)
         {
             if (offset + 2 > length)
             {
+                dprintf("jpad: macro payload ended in step %u key %u\n", step_index, key_index);
                 return false;
             }
-            macro->steps[step_index].keys[key_index] = (uint16_t)((uint16_t)data[offset] | ((uint16_t)data[offset + 1] << 8));
+            updated.steps[step_index].keys[key_index] = (uint16_t)((uint16_t)data[offset] | ((uint16_t)data[offset + 1] << 8));
             offset += 2;
         }
     }
 
     if (offset != length)
     {
+        dprintf("jpad: macro payload has %u trailing bytes\n", length - offset);
         return false;
     }
 
+    *macro = updated;
     dprintf("jpad: macro update layer %d slot %d steps %d delay %d\n", layer, index, step_count, delay_ms);
     return true;
 }
 
 static void handle_set_encoder(const uint8_t *data, uint8_t length)
 {
-    jpad_encoder_t *encoder = length >= 6 ? jpad_config_encoder(data[1]) : NULL;
+    if (length < 6)
+    {
+        dprintf("jpad: set encoder needs at least 6 bytes, got %u\n", length);
+        log_hex("set encoder report", data, length);
+        send_error(JPAD_ERROR_MALFORMED_PACKET);
+        return;
+    }
+
+    jpad_encoder_t *encoder = jpad_config_encoder(data[1]);
     if (encoder == NULL)
     {
+        dprintf("jpad: set encoder layer %u is out of range (0..%u)\n", data[1], JPAD_NUM_LAYERS - 1);
+        log_hex("set encoder report", data, length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -139,9 +234,19 @@ static void handle_set_encoder(const uint8_t *data, uint8_t length)
 
 static void handle_set_repeat(const uint8_t *data, uint8_t length)
 {
-    jpad_macro_t *macro = length >= 5 ? jpad_config_macro(data[1], data[2]) : NULL;
+    if (length < 5)
+    {
+        dprintf("jpad: set repeat needs at least 5 bytes, got %u\n", length);
+        log_hex("set repeat report", data, length);
+        send_error(JPAD_ERROR_MALFORMED_PACKET);
+        return;
+    }
+
+    jpad_macro_t *macro = jpad_config_macro(data[1], data[2]);
     if (macro == NULL)
     {
+        dprintf("jpad: set repeat layer %u slot %u is out of range (layers 0..%u, slots 0..%u)\n", data[1], data[2], JPAD_NUM_LAYERS - 1, JPAD_NUM_MACROS - 1);
+        log_hex("set repeat report", data, length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -156,6 +261,8 @@ static void handle_fragment(const uint8_t *data, uint8_t length)
 
     if (length < JPAD_FRAGMENT_HEADER_SIZE + 1)
     {
+        dprintf("jpad: %s fragment needs at least %u bytes, got %u\n", command_name(command), JPAD_FRAGMENT_HEADER_SIZE + 1, length);
+        log_hex("fragment report", data, length);
         reset_fragment_transaction();
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
@@ -168,6 +275,8 @@ static void handle_fragment(const uint8_t *data, uint8_t length)
 
     if (total == 0 || index >= total || payload_length > length - JPAD_FRAGMENT_HEADER_SIZE)
     {
+        dprintf("jpad: bad %s fragment header: transaction %u, index %u of %u, payload %u bytes, report %u bytes (payload limit %u)\n", command_name(command), transaction, index, total, payload_length, length, length - JPAD_FRAGMENT_HEADER_SIZE);
+        log_hex("fragment report", data, length);
         reset_fragment_transaction();
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
@@ -185,7 +294,8 @@ static void handle_fragment(const uint8_t *data, uint8_t length)
 
     if (!fragment_active || transaction != fragment_transaction || total != fragment_total || command != fragment_command)
     {
-        dprintf("jpad: dropping out of order fragment\n");
+        dprintf("jpad: fragment does not match the open transfer: transaction %u (open %u), total %u (open %u), command %u (open %u), active %d\n", transaction, fragment_transaction, total, fragment_total, command, fragment_command, fragment_active);
+        log_hex("fragment report", data, length);
         reset_fragment_transaction();
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
@@ -193,7 +303,8 @@ static void handle_fragment(const uint8_t *data, uint8_t length)
 
     if (index != fragment_next)
     {
-        dprintf("jpad: dropping fragment %d, expected %d\n", index, fragment_next);
+        dprintf("jpad: fragment %u arrived, expected %u (transaction %u)\n", index, fragment_next, transaction);
+        log_hex("fragment report", data, length);
         reset_fragment_transaction();
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
@@ -201,7 +312,7 @@ static void handle_fragment(const uint8_t *data, uint8_t length)
 
     if (blob_length + payload_length > sizeof(blob))
     {
-        dprintf("jpad: layout payload too large\n");
+        dprintf("jpad: layout payload too large: %u + %u bytes does not fit in %u\n", blob_length, payload_length, sizeof(blob));
         reset_fragment_transaction();
         send_error(JPAD_ERROR_LAYOUT_REJECTED);
         return;
@@ -223,7 +334,8 @@ static void handle_fragment(const uint8_t *data, uint8_t length)
     }
     else
     {
-        dprintf("jpad: rejected payload of %d bytes\n", blob_length);
+        dprintf("jpad: rejected %s payload of %u bytes\n", command_name(command), blob_length);
+        log_hex("payload start", blob, blob_length);
         send_error(JPAD_ERROR_LAYOUT_REJECTED);
     }
 
@@ -234,6 +346,8 @@ static void handle_get_layout(const uint8_t *data, uint8_t length)
 {
     if (length < 4)
     {
+        dprintf("jpad: get layout needs at least 4 bytes, got %u\n", length);
+        log_hex("get layout report", data, length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -244,6 +358,7 @@ static void handle_get_layout(const uint8_t *data, uint8_t length)
     uint16_t total_length = jpad_config_serialize(blob, sizeof(blob));
     if (total_length == 0)
     {
+        dprintf("jpad: could not serialize the layout\n");
         send_error(JPAD_ERROR_LAYOUT_REJECTED);
         return;
     }
@@ -251,7 +366,7 @@ static void handle_get_layout(const uint8_t *data, uint8_t length)
     uint16_t total_fragments = (uint16_t)((total_length + JPAD_FRAGMENT_PAYLOAD_SIZE - 1) / JPAD_FRAGMENT_PAYLOAD_SIZE);
     if (index >= total_fragments)
     {
-        dprintf("jpad: requested layout fragment %d of %d\n", index, total_fragments);
+        dprintf("jpad: requested layout fragment %u, but only %u exist (%u bytes)\n", index, total_fragments, total_length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -270,6 +385,8 @@ static void handle_ping(const uint8_t *data, uint8_t length)
 {
     if (length < 2)
     {
+        dprintf("jpad: ping needs at least 2 bytes, got %u\n", length);
+        log_hex("ping report", data, length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -290,6 +407,8 @@ static void handle_save_layout(const uint8_t *data, uint8_t length)
 {
     if (length < 2)
     {
+        dprintf("jpad: save layout needs at least 2 bytes, got %u\n", length);
+        log_hex("save layout report", data, length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -309,6 +428,8 @@ static void handle_reset_layout(const uint8_t *data, uint8_t length)
 {
     if (length < 2)
     {
+        dprintf("jpad: reset layout needs at least 2 bytes, got %u\n", length);
+        log_hex("reset layout report", data, length);
         send_error(JPAD_ERROR_MALFORMED_PACKET);
         return;
     }
@@ -322,8 +443,17 @@ void jpad_protocol_receive(uint8_t *data, uint8_t length)
 {
     if (data == NULL || length < 2)
     {
+        dprintf("jpad: ignoring a report of %u bytes, every command needs at least 2\n", length);
+        if (data != NULL)
+        {
+            log_hex("short report", data, length);
+        }
         return;
     }
+
+#if JPAD_PROTOCOL_TRACE
+    dprintf("jpad: rx command %u (%s), %u bytes\n", data[0], command_name(data[0]), length);
+#endif
 
     switch (data[0])
     {
@@ -350,7 +480,8 @@ void jpad_protocol_receive(uint8_t *data, uint8_t length)
             handle_ping(data, length);
             break;
         default:
-            dprintf("jpad: unknown command %d\n", data[0]);
+            dprintf("jpad: unknown command %u (%s), %u bytes\n", data[0], command_name(data[0]), length);
+            log_hex("unknown command report", data, length);
             send_error(JPAD_ERROR_UNSUPPORTED_COMMAND);
             break;
     }

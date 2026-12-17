@@ -142,7 +142,10 @@ example `SWITCH_LAYER_2, KC_TAB` goes to layer 2 and presses the tab key.
 
 The board exposes a raw HID interface (`FEED:0000`, usage page `FF60`, usage
 `0061`). Every report is 32 bytes and carries one command, the device answers
-request/response commands with a single report.
+request/response commands with a single report. On Windows and macOS the host
+puts the report ID byte (`0x00`, the interface has a single unnumbered report)
+in front of every report it writes; those HID stacks strip it again, while the
+Linux hidraw backend passes the buffer through unchanged and must not get it.
 
 | Command        | Value | Direction      | Purpose                                                       |
 | -------------- | ----- | -------------- | ------------------------------------------------------------- |
@@ -189,6 +192,33 @@ for other things.
 The layout is written only when the host sends `SAVE_LAYOUT`, never while you are
 editing, so flash wear stays out of the way. The device answers the command after
 the write finished, and the host retries if the answer is lost.
+
+### Debugging with the QMK console
+
+The firmware has `CONSOLE_ENABLE = yes`, so `qmk console` shows what the board
+logs over USB. Every rejected report is logged with the reason, the relevant
+header fields and the first 12 bytes in hex, followed by the error that was sent
+back to the host:
+
+```
+jpad: bad set macro fragment header: transaction 0, index 0 of 0, payload 0 bytes, report 32 bytes (payload limit 25)
+jpad: fragment report (len 32): 01 00 00 00 00 00 00 00 00 00 00 00 ...
+jpad: -> error 2 (malformed packet)
+```
+
+That example is what a report shifted by one byte looks like: the command byte
+was eaten and the transaction number (1, `set macro`) ended up in the command
+position. It is the signature of a host write without the leading report ID
+byte described above. Rejected layouts log the specific field that failed in
+`jpad_config.c`, such as a bad magic value, a length mismatch or a truncated
+step.
+
+To log every report that arrives, not only the rejected ones, add this line to
+`qmk-config/jpad_4x4_macropad/keymaps/default/rules.mk` and reflash:
+
+```make
+OPT_DEFS += -DJPAD_PROTOCOL_TRACE=1
+```
 
 ### Limits
 

@@ -13,6 +13,11 @@ const USAGE: u16 = 0x0061;
 
 const REPORT_SIZE: usize = 32;
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+const REPORT_ID_PREFIX: usize = 1;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const REPORT_ID_PREFIX: usize = 0;
+
 const CMD_SET_ENCODER: u8 = 0;
 const CMD_SET_MACRO: u8 = 1;
 const CMD_SET_REPEAT: u8 = 2;
@@ -152,15 +157,13 @@ impl Device {
     }
 
     fn write_report(&self, report: &[u8]) -> Result<(), DeviceError> {
-        let mut buffer = vec![0u8; REPORT_SIZE];
-        let length = report.len().min(REPORT_SIZE);
-        buffer[..length].copy_from_slice(&report[..length]);
-        self.handle.write(&buffer)?;
+        self.handle
+            .write(&framed_report(report, REPORT_ID_PREFIX))?;
         Ok(())
     }
 
     fn read_report(&self, timeout_ms: i32) -> Result<Option<Vec<u8>>, DeviceError> {
-        let mut buffer = [0u8; REPORT_SIZE + 1];
+        let mut buffer = [0u8; REPORT_ID_PREFIX + REPORT_SIZE];
         let read = self.handle.read_timeout(&mut buffer, timeout_ms)?;
         if read == 0 {
             return Ok(None);
@@ -433,6 +436,13 @@ fn padded(command: &[u8]) -> Vec<u8> {
     report
 }
 
+fn framed_report(report: &[u8], report_id_prefix: usize) -> Vec<u8> {
+    let mut buffer = vec![0u8; report_id_prefix + REPORT_SIZE];
+    let length = report.len().min(REPORT_SIZE);
+    buffer[report_id_prefix..report_id_prefix + length].copy_from_slice(&report[..length]);
+    buffer
+}
+
 fn simple_request(command: u8, transaction: u8) -> Vec<u8> {
     padded(&[command, transaction])
 }
@@ -517,4 +527,23 @@ fn parse_ping(report: &[u8], transaction: u8) -> Result<DeviceStatus, String> {
             false => 0,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_without_id_starts_with_the_command() {
+        let framed = framed_report(&simple_request(CMD_PING, 1), 0);
+        assert_eq!(framed.len(), REPORT_SIZE);
+        assert_eq!(&framed[..2], &[CMD_PING, 1]);
+    }
+
+    #[test]
+    fn report_with_id_starts_with_zero_and_keeps_the_command() {
+        let framed = framed_report(&simple_request(CMD_PING, 1), 1);
+        assert_eq!(framed.len(), REPORT_SIZE + 1);
+        assert_eq!(&framed[..3], &[0, CMD_PING, 1]);
+    }
 }

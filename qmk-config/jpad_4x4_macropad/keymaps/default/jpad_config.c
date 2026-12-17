@@ -159,9 +159,16 @@ uint16_t jpad_config_serialize(uint8_t *out, uint16_t max) {
   return writer.length;
 }
 
+static bool reject_layout(const char *reason) {
+  dprintf("jpad: layout rejected: %s\n", reason);
+  return false;
+}
+
 bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
   if (data == NULL || length < JPAD_BLOB_HEADER_SIZE ||
       length > JPAD_BLOB_MAX) {
+    dprintf("jpad: layout rejected: blob length %u is not between %u and %u\n",
+            length, JPAD_BLOB_HEADER_SIZE, JPAD_BLOB_MAX);
     return false;
   }
 
@@ -182,16 +189,22 @@ bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
       !reader_take_u8(&reader, &macro_count) ||
       !reader_take_u8(&reader, &max_steps) ||
       !reader_take_u8(&reader, &max_step_keys)) {
-    return false;
+    return reject_layout("blob is shorter than its header");
   }
 
   if (magic != JPAD_BLOB_MAGIC || version != JPAD_BLOB_VERSION || flags != 0 ||
       total_length != length) {
+    dprintf("jpad: layout rejected: header magic 0x%04X, version %u, flags "
+            "%u, length %u (got %u bytes)\n",
+            magic, version, flags, total_length, length);
     return false;
   }
 
   if (layer_count > JPAD_NUM_LAYERS || macro_count > JPAD_NUM_MACROS ||
       max_steps > JPAD_MAX_STEPS || max_step_keys > JPAD_MAX_STEP_KEYS) {
+    dprintf("jpad: layout rejected: header says %u layers, %u macros, %u "
+            "steps, %u keys per step\n",
+            layer_count, macro_count, max_steps, max_step_keys);
     return false;
   }
 
@@ -215,10 +228,15 @@ bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
         if (!reader_take_u8(&reader, &step_count) ||
             !reader_take_u16(&reader, &repeat_interval) ||
             !reader_take_u16(&reader, &delay_ms)) {
+          dprintf("jpad: layout rejected: blob ended at layer %u slot %u\n",
+                  layer, index);
           return false;
         }
 
         if (step_count > max_steps) {
+          dprintf("jpad: layout rejected: layer %u slot %u has %u steps, "
+                  "max is %u\n",
+                  layer, index, step_count, max_steps);
           return false;
         }
 
@@ -229,8 +247,16 @@ bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
         }
 
         for (uint8_t step_index = 0; step_index < step_count; step_index++) {
-          if (!reader_take_u8(&reader, &key_count) ||
-              key_count > max_step_keys) {
+          if (!reader_take_u8(&reader, &key_count)) {
+            dprintf("jpad: layout rejected: blob ended before layer %u slot %u "
+                    "step %u\n",
+                    layer, index, step_index);
+            return false;
+          }
+          if (key_count > max_step_keys) {
+            dprintf("jpad: layout rejected: layer %u slot %u step %u has %u "
+                    "keys, max is %u\n",
+                    layer, index, step_index, key_count, max_step_keys);
             return false;
           }
 
@@ -241,6 +267,9 @@ bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
           for (uint8_t key_index = 0; key_index < key_count; key_index++) {
             uint16_t keycode;
             if (!reader_take_u16(&reader, &keycode)) {
+              dprintf("jpad: layout rejected: blob ended in layer %u slot %u "
+                      "step %u key %u\n",
+                      layer, index, step_index, key_index);
               return false;
             }
             if (apply) {
@@ -255,6 +284,8 @@ bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
       uint16_t counterclockwise, clockwise;
       if (!reader_take_u16(&reader, &counterclockwise) ||
           !reader_take_u16(&reader, &clockwise)) {
+        dprintf("jpad: layout rejected: blob ended at encoder for layer %u\n",
+                layer);
         return false;
       }
       if (apply) {
@@ -265,6 +296,8 @@ bool jpad_config_deserialize(const uint8_t *data, uint16_t length) {
   }
 
   if (!reader.ok || reader.offset != length) {
+    dprintf("jpad: layout rejected: read %u of %u bytes\n", reader.offset,
+            length);
     return false;
   }
 
